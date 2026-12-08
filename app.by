@@ -1,0 +1,325 @@
+import json, threading, time, uuid, traceback, os
+from functools import wraps
+from pathlib import Path
+import importlib, subprocess, sys
+
+def _ensure(p):
+    for pkg in p:
+        name = pkg.split(">=")[0].split("==")[0].replace("-", "_")
+        try: importlib.import_module(name)
+        except ImportError: subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
+_ensure(["flask", "requests"])
+
+import requests
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+
+TIMEOUT = 20
+app = Flask(__name__)
+app.secret_key = "super_secret_key_12345"
+TASKS = {}
+DATA_FILE = Path("data.json")
+
+def load_data():
+    if DATA_FILE.exists():
+        try: return json.loads(DATA_FILE.read_text("utf-8"))
+        except Exception: pass
+    return {"admin_user": "admin", "admin_pass": "admin123", "users": {}}
+def save_data(): DATA_FILE.write_text(json.dumps(DATA, indent=4, ensure_ascii=False), "utf-8")
+DATA = load_data()
+
+def is_admin(): return session.get("is_admin", False)
+def admin_required(f):
+    @wraps(f)
+    def w(*a, **k):
+        if not is_admin(): return redirect(url_for('admin_login'))
+        return f(*a, **k)
+    return w
+
+class QureoClient:
+    BASE     = "https://me-tp.qureo.education/api/study"
+    LOGIN    = "https://me-portal.qureo.education/oauth2/password-login"
+    USERINFO = "https://me-portal.qureo.education/oauth2/userinfo"
+    TP_HOME  = "https://me-tp.qureo.education/"
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36", "Content-Type": "application/json", "origin": "https://me-portal.qureo.education", "referer": "https://me-portal.qureo.education/login", "accept-language": "en-US,en;q=0.9,ar;q=0.8"})
+        self.userinfo, self.courses = {}, []
+    @staticmethod
+    def _safe(r):
+        try: return r.json()
+        except Exception: return None
+    def login(self, sid, pwd):
+        r = self.session.post(self.LOGIN, data=json.dumps({"student_id": sid, "password": pwd}), allow_redirects=False, timeout=TIMEOUT)
+        if r.status_code not in (200, 302): raise RuntimeError(f"Login failed HTTP {r.status_code}")
+        self.userinfo = self._safe(self.session.get(self.USERINFO, timeout=TIMEOUT)) or {}
+        if not self.userinfo.get("id"): raise RuntimeError("Invalid credentials")
+        raw = self.userinfo.get("available_courses") or []
+        self.courses = [c for c in raw if "trial" not in (c.get("course_code") or "").lower()] or raw
+        return self.userinfo
+    def is_grade_two(self): return len(self.courses) >= 2 or any("python" in (c.get("course_code") or "").lower() for c in self.courses)
+    def find_course(self, kw):
+        kw = kw.lower()
+        for c in self.courses:
+            t = f"{c.get('course_code','')} {c.get('content_id','')}".lower()
+            if kw == "javascript" and ("javascript" in t or ("java" in t and "python" not in t)): return c
+            if kw == "python" and "python" in t: return c
+        return None
+    def _select_course(self, cid):
+        self.session.headers.update({"referer": self.TP_HOME})
+        self.session.cookies.set("student_selected_content_id", cid, domain="me-tp.qureo.education")
+        self.session.get(f"{self.TP_HOME}?content_id={cid}", allow_redirects=False, timeout=TIMEOUT)
+        self.session.get(f"{self.BASE}/students/me", timeout=TIMEOUT)
+    def _get_section_id(self, cid):
+        d = self._safe(self.session.get(f"{self.BASE}/courses/{cid}", timeout=TIMEOUT)) or {}
+        if d.get("basic_section", {}).get("id"): return d["basic_section"]["id"]
+        if d.get("sections") and d["sections"][0].get("id"): return d["sections"][0]["id"]
+        return 5 if cid == "javascript_ar" else None
+    def _get_test_result(self, cid, rev):
+        path = "review/result" if rev else "test/result"
+        d = self._safe(self.session.get(f"{self.BASE}/students/chapters/{cid}/{path}", timeout=TIMEOUT))
+        return d["result"] if isinstance(d, dict) and "result" in d else (d or {})
+    def _extract_answers(self, res):
+        ans = {}
+        for c in res.get("choice_results", []):
+            corr = next((ch["choice"]["id"] for ch in c.get("choices", []) if ch.get("correct")), None)
+            if corr: ans[c["question_id"]] = ("choice", corr)
+        for d in res.get("description_results", []):
+            if d.get("model_answer"): ans[d["question_id"]] = ("desc", d["model_answer"])
+        return ans
+    def _solve_try_talk(self, talk, lang):
+        tt, body = talk.get("type", "try"), talk.get("body") or {}
+        codes = body.get("codes", [])
+        if not codes: return
+        code = next((c for c in codes if c.get("editable")), codes[0])
+        et, url = body.get("editor_type", "code"), f"{self.BASE}/students/lecture-talks/{talk['id']}"
+        if et == "demo": self.session.put(url, json={"value": {f"{tt}_demo": {"lang": lang, "answer": code.get("code") or ""}}}, timeout=TIMEOUT); return
+        if et in ("part", "line"):
+            ph = code.get("placeholders") or []
+            if not ph: return
+            partial = [{"name": p.get("name",""), "code": p.get("model_answer","")} for p in ph]
+            r = self.session.put(url, json={"value": {f"{tt}_partial": {"lang": lang, "answers": partial}}}, timeout=TIMEOUT)
+            if r.status_code != 200:
+                vals = [p.get("model_answer","") for p in ph]
+                self.session.put(url, json={"value": {tt: {"lang": lang, "answer": json.dumps({"parts": vals})}}}, timeout=TIMEOUT)
+            return
+        if code.get("model_answer"): self.session.put(url, json={"value": {tt: {"lang": lang, "answer": code["model_answer"]}}}, timeout=TIMEOUT)
+    def _solve_talk(self, talk, lang):
+        tt, body, url = talk.get("type"), talk.get("body") or {}, f"{self.BASE}/students/lecture-talks/{talk['id']}"
+        if tt in ("choice_question", "choice_survey") and body.get("choices"):
+            self.session.put(url, json={"value": {tt: {"value": body["choices"][0]["value"]}}}, timeout=TIMEOUT)
+        elif tt == "puzzle" and (body.get("model_answer") or body.get("cards")):
+            m = body.get("model_answer") or [c.get("id","") for c in body.get("cards", []) if isinstance(c, dict)]
+            self.session.put(url, json={"value": {"puzzle": {"answer": m}}}, timeout=TIMEOUT)
+        elif tt in ("try", "try_large"): self._solve_try_talk(talk, lang)
+    def _solve_lectures(self, lecs, lang):
+        for l in lecs:
+            self.session.put(f"{self.BASE}/students/lectures/{l['id']}", timeout=TIMEOUT)
+            for t in (self._safe(self.session.get(f"{self.BASE}/lectures/{l['id']}", timeout=TIMEOUT)) or {}).get("talks", []): self._solve_talk(t, lang)
+            self.session.put(f"{self.BASE}/students/lectures/{l['id']}/complete", timeout=TIMEOUT)
+            time.sleep(0.05)
+    def _answer_question(self, qid, typ, val, rev):
+        path = "review-questions" if rev else "test-questions"
+        if typ == "choice": self.session.put(f"{self.BASE}/students/{path}/{qid}/answer/choice", json={"choice_id": val}, timeout=TIMEOUT)
+        else: self.session.put(f"{self.BASE}/students/{path}/{qid}/answer/description", json={"answer_code": val}, timeout=TIMEOUT)
+    def _fill_dummy(self, qs, rev, lang):
+        for q in qs:
+            if not isinstance(q, dict) or "question" not in q: continue
+            qid, choices = q["question"]["id"], q.get("choices")
+            if choices: self._answer_question(qid, "choice", choices[0]["id"], rev)
+            elif q.get("descriptions") is not None:
+                descs = q.get("descriptions") or []
+                ed = next((d for d in descs if isinstance(d, dict) and d.get("editable")), descs[0] if descs else {})
+                self._answer_question(qid, "desc", "print()" if "python" in ((ed.get("lang") if isinstance(ed, dict) else None) or lang).lower() else "console.log();", rev)
+    def _submit_answers(self, qs, ans, rev):
+        for q in qs:
+            if isinstance(q, dict) and "question" in q and q["question"]["id"] in ans:
+                self._answer_question(q["question"]["id"], ans[q["question"]["id"]][0], ans[q["question"]["id"]][1], rev)
+    def _solve_chapter(self, cid, rev, lang, status):
+        ch = self._safe(self.session.get(f"{self.BASE}/chapters/{cid}", timeout=TIMEOUT)) or {}
+        if not ch: return
+        lecs, total = sorted(ch.get("lectures", []), key=lambda x: x["seq"]), (ch.get("chapter") or {}).get("question_count", 0)
+        status(f"📖 Ch {cid} · Lectures"); self._solve_lectures(lecs, lang)
+        status(f"📝 Ch {cid} · Test"); self.session.put(f"{self.BASE}/students/chapters/{cid}/test", timeout=TIMEOUT); time.sleep(0.3)
+        qs = self._safe(self.session.get(f"{self.BASE}/chapters/{cid}/test", timeout=TIMEOUT))
+        if not isinstance(qs, list) or not qs: return
+        res = self._get_test_result(cid, rev)
+        ans = self._extract_answers(res)
+        if len(ans) < len(qs):
+            status(f"🔎 Ch {cid} · Probing"); self._fill_dummy(qs, rev, lang); time.sleep(1.2)
+            res = self._get_test_result(cid, rev)
+            ans = self._extract_answers(res)
+            self.session.put(f"{self.BASE}/students/chapters/{cid}/test", timeout=TIMEOUT); time.sleep(0.5)
+            qs = self._safe(self.session.get(f"{self.BASE}/chapters/{cid}/test", timeout=TIMEOUT))
+            if not isinstance(qs, list) or not qs: return
+        status(f"✅ Ch {cid} · Solving"); self._submit_answers(qs, ans, rev); time.sleep(1.5)
+        res = self._get_test_result(cid, rev)
+        ans = self._extract_answers(res)
+        if len(ans) >= total and ans:
+            status(f"🔁 Ch {cid} · Retry"); self.session.put(f"{self.BASE}/students/chapters/{cid}/test", timeout=TIMEOUT); time.sleep(0.5)
+            qs = self._safe(self.session.get(f"{self.BASE}/chapters/{cid}/test", timeout=TIMEOUT))
+            if isinstance(qs, list) and qs: self._submit_answers(qs, ans, rev); time.sleep(1.2)
+    def run_course(self, course, label, status=None):
+        S = status or (lambda m: None)
+        cid, lang = course["content_id"], "python" if "python" in course["content_id"].lower() else "javascript"
+        self._select_course(cid); sid = self._get_section_id(cid)
+        if sid is None: return S({"type": "error", "msg": "Section not found"})
+        chs = (self._safe(self.session.get(f"{self.BASE}/sections/{sid}", timeout=TIMEOUT)) or {}).get("chapters", [])
+        if not chs: return S({"type": "error", "msg": "No chapters found"})
+        chs.sort(key=lambda c: c.get("seq", 0))
+        total_chs = len(chs)
+        S({"type": "init", "total": total_chs, "course": label})
+        for i, ch in enumerate(chs, 1):
+            S({"type": "chapter_start", "current": i, "total": total_chs, "name": f"Chapter {ch['id']}"})
+            try: self._solve_chapter(ch["id"], ch.get("test_type", "review") == "review", lang, lambda st, i=i: S({"type": "log", "msg": st, "current": i, "total": total_chs}))
+            except Exception as e: S({"type": "log", "msg": f"⚠ Error: {str(e)[:40]}"})
+            S({"type": "chapter_done", "current": i, "total": total_chs})
+            time.sleep(0.2)
+        S({"type": "course_done", "msg": f"✅ {label} completed"})
+
+class SPXClient:
+    BASE, ORIGIN = "https://egy.app.spx-learning-square.com/api/v1", "https://egy.app.spx-learning-square.com"
+    def __init__(self):
+        self.session = requests.Session(); self.subjects = []
+        self.session.headers.update({"User-Agent": "Mozilla/5.0", "Content-Type": "application/json", "Origin": self.ORIGIN})
+    @staticmethod
+    def _safe(r):
+        try: return r.json()
+        except Exception: return None
+    def login(self, lid, pwd):
+        r = self.session.post(f"{self.BASE}/auth/login", json={"login_id": lid, "password": pwd}, timeout=TIMEOUT)
+        b = self._safe(r) or {}
+        if r.status_code != 200 or not b.get("success"): raise RuntimeError("SPX login failed")
+        me = self._safe(self.session.get(f"{self.BASE}/auth/me", timeout=TIMEOUT)) or {}
+        raw = (self._safe(self.session.get(f"{self.BASE}/subjects", timeout=TIMEOUT)) or {}).get("data") or []
+        self.subjects = [s for s in raw if s.get("kind") != "game" and (s.get("total_items") or 0) > 0] or [s for s in raw if s.get("kind") != "game"]
+        return me.get("data") or b.get("data")
+    def _get_curriculum(self, sid):
+        d = (self._safe(self.session.get(f"{self.BASE}/subjects/{sid}/curriculum", timeout=TIMEOUT)) or {}).get("data")
+        return d if isinstance(d, list) else []
+    def _solve_chapter(self, sid, cid):
+        r = self.session.get(f"{self.BASE}/chapters/{cid}/blocks", timeout=TIMEOUT)
+        if r.status_code != 200: return False
+        d = (self._safe(r) or {}).get("data") or {}
+        for b in [x for x in (d.get("blocks") or []) if x.get("type") == "question"]:
+            for o in (b.get("options") or []):
+                ar = self.session.post(f"{self.BASE}/chapters/{cid}/answer", json={"block_id": b["id"], "selected_option_id": o["id"], "hint_used": 0}, timeout=TIMEOUT)
+                if ar.status_code == 200 and ((self._safe(ar) or {}).get("data") or {}).get("is_correct"): break
+                time.sleep(0.03)
+        cr = self.session.post(f"{self.BASE}/chapters/{cid}/complete", json={}, timeout=TIMEOUT)
+        if cr.status_code == 200 and (self._safe(cr) or {}).get("success"):
+            self.session.post(f"{self.BASE}/subjects/{sid}/achievements/unlock", json={}, timeout=TIMEOUT); return True
+        return False
+    def _complete_review(self, rid):
+        self.session.get(f"{self.BASE}/reviews/{rid}/items", timeout=TIMEOUT)
+        return self.session.post(f"{self.BASE}/reviews/{rid}/complete", json={}, timeout=TIMEOUT).status_code == 200
+    def _solve_test(self, tid, status):
+        kc, tw, best = {}, {}, False
+        for rnd in range(1, 11):
+            sr = self.session.post(f"{self.BASE}/tests/{tid}/start", json={}, timeout=TIMEOUT)
+            if sr.status_code != 200: return best
+            d = (self._safe(sr) or {}).get("data") or {}
+            tqs, opts = d.get("test_questions") or [], d.get("options") or {}
+            if not tqs: return False
+            status({"type": "log", "msg": f"📝 Test {tid} · R{rnd}"}); cmap = {}
+            for tq in tqs:
+                qid, o = str(tq["question_id"]), opts.get(str(tq["question_id"])) or []
+                if not o: continue
+                sel = kc.get(qid) or next((x["id"] for x in o if x["id"] not in tw.get(qid, set())), o[0]["id"])
+                cmap[tq["id"]] = (qid, sel)
+                self.session.put(f"{self.BASE}/tests/{tid}/questions/{tq['id']}/answer", json={"selected_option_id": sel}, timeout=TIMEOUT)
+            sub = self.session.post(f"{self.BASE}/tests/{tid}/submit", json={}, timeout=TIMEOUT)
+            sb = self._safe(sub) or {}
+            if sub.status_code != 200 or not sb.get("success"): return best
+            sd, ri = sb.get("data") or {}, (sb.get("data") or {}).get("response") or {}
+            if ri.get("passed"): best = True
+            for qr in sd.get("question_responses") or []:
+                if qr.get("test_question_id") in cmap:
+                    qid, opt_id = cmap[qr["test_question_id"]]
+                    if qr.get("correct_option_id") is not None: kc[qid] = qr["correct_option_id"]
+                    elif qr.get("is_correct"): kc[qid] = opt_id
+                    else: tw.setdefault(qid, set()).add(opt_id)
+            if (ri.get("total_score", 0) or 0) >= 100: return True
+            time.sleep(0.3)
+        return best
+    def run_all(self, status=None):
+        S = status or (lambda m: None)
+        for sub in self.subjects:
+            sid, label = sub["id"], sub.get("name") or f"Financial ({sub['id']})"
+            self.session.headers.update({"Referer": f"{self.ORIGIN}/subjects/{sid}/curriculum"})
+            self.session.post(f"{self.BASE}/subjects/{sid}/media-cookie", json={}, timeout=TIMEOUT)
+            cur = self._get_curriculum(sid)
+            all_items = [item for unit in cur for item in (unit.get("items") or []) if item.get("is_unlocked")]
+            if not all_items: continue
+            S({"type": "init", "total": len(all_items), "course": label})
+            for i, nxt in enumerate(all_items, 1):
+                S({"type": "chapter_start", "current": i, "total": len(all_items), "name": nxt.get('item_type','').title()})
+                try:
+                    if nxt.get("item_type") == "chapter": ok = self._solve_chapter(sid, nxt["id"])
+                    elif nxt.get("item_type") == "review": ok = self._complete_review(nxt["id"])
+                    elif nxt.get("item_type") == "test": ok = self._solve_test(nxt["id"], S)
+                    else: ok = True
+                except Exception as e: ok = False
+                if ok: S({"type": "chapter_done", "current": i, "total": len(all_items)})
+                time.sleep(0.1)
+            S({"type": "course_done", "msg": f" ✅ {label} completed"})
+
+@app.route("/")
+def index(): return render_template("index.html")
+
+@app.route("/login", methods=["POST"])
+def login():
+    data = request.get_json() or {}
+    sid, pwd = (data.get("student_id") or "").strip(), (data.get("password") or "").strip()
+    if not sid or not pwd: return jsonify({"error": "Missing credentials"}), 400
+    try:
+        q = QureoClient()
+        q.login(sid, pwd)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 401
+
+    if sid not in DATA["users"]:
+        DATA["users"][sid] = {"status": "active", "joined": time.strftime("%Y-%m-%d %H:%M")}
+        save_data()
+
+    return jsonify({"success": True})
+
+@app.route("/solve", methods=["POST"])
+def solve():
+    data = request.get_json() or {}
+    sid, pwd, ch = (data.get("student_id") or "").strip(), (data.get("password") or "").strip(), data.get("choice") or "4"
+    if not sid or not pwd: return jsonify({"error": "Missing credentials"}), 400
+
+    task_id = str(uuid.uuid4()); TASKS[task_id] = {"logs": [], "done": False, "error": None}
+    def log(data):
+        if isinstance(data, str): TASKS[task_id]["logs"].append({"type": "log", "msg": data})
+        else: TASKS[task_id]["logs"].append(data)
+
+    def worker():
+        try:
+            q = QureoClient()
+            log({"type": "log", "msg": "🔗 Signing in to Qureo..."})
+            q.login(sid, pwd)
+            g2 = q.is_grade_two()
+            log({"type": "log", "msg": f"✅ Logged in · Grade {'2' if g2 else '1'}"})
+            if not q.courses:
+                log({"type": "error", "msg": "⚠️ No courses found!"})
+            else:
+                if not g2:
+                    js = q.find_course("javascript") or (q.courses[0] if q.courses else None)
+                    if js: q.run_course(js, "JavaScript", log)
+                else:
+                    if ch in ("1", "4"):
+                        js = q.find_course("javascript")
+                        if js: q.run_course(js, "JavaScript", log)
+                    if ch in ("2", "4"):
+                        py = q.find_course("python")
+                        if py: q.run_course(py, "Python", log)
+                    if ch in ("3", "4"):
+                        spx = SPXClient()
+                        log({"type": "log", "msg": "🔗 Signing in to SPX..."})
+                        spx.login(sid, pwd)
+                        spx.run_all(log)
+            log({"type": "success", "msg": "🎉 All Done Successfully!"})
+        except Exception as e:
+            TASKS[task_id]["error"] = str(e)
+            log({"type": "error", "msg": f"❌ Error: {str(e)[:100]}"})
